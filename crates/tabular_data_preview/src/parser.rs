@@ -42,7 +42,9 @@ const TABULAR_FORMATS: &[(&str, TabularFormat)] = &[
 
 impl TabularFormat {
     pub(crate) fn from_editor(editor: &Entity<Editor>, cx: &App) -> Option<Self> {
-        Self::from_extension(editor_file_extension(editor, cx)?)
+        editor_file_extension(editor, cx)
+            .and_then(Self::from_extension)
+            .or_else(|| editor.read(cx).is_csv(cx).then_some(Self::Csv))
     }
 
     pub(crate) fn from_extension(ext: &str) -> Option<Self> {
@@ -119,16 +121,8 @@ impl TabularDataPreviewPane {
                     .as_singleton()
                     .map(|b| b.read(cx).text_snapshot());
 
-                let extension = editor_file_extension(&editor, cx);
-
-                let format = extension
-                    .and_then(TabularFormat::from_extension)
-                    .unwrap_or_else(|| {
-                        log::warn!(
-                            "unrecognized tabular data extension {extension:?}, defaulting to CSV"
-                        );
-                        TabularFormat::Csv
-                    });
+                // Keep an open plain text preview working through partial edits.
+                let format = TabularFormat::from_editor(&editor, cx).unwrap_or(TabularFormat::Csv);
 
                 (buffer_ref, format)
             })?;

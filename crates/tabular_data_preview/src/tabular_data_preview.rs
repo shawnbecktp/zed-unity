@@ -17,10 +17,9 @@ mod table_data_engine;
 mod table_view;
 pub mod types;
 
-actions!(
-    tabular_data,
-    [OpenPreview, OpenPreviewToTheSide, ClearSelection]
-);
+pub use zed_actions::preview::tabular_data::{OpenPreview, OpenPreviewToTheSide};
+
+actions!(tabular_data, [ClearSelection]);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -85,25 +84,21 @@ pub fn init(cx: &mut App) {
 
 impl TabularDataPreviewPane {
     pub fn register(workspace: &mut Workspace) {
-        workspace.register_action_renderer(|div, _, _, cx| {
-            div.on_action(cx.listener(|workspace, _: &OpenPreview, window, cx| {
-                if let Some(editor) =
-                    Self::resolve_active_item_as_tabular_data_editor(workspace, cx)
-                {
-                    let pane = workspace.active_pane().clone();
-                    Self::open_preview_in_pane(editor, pane, window, cx);
-                }
-            }))
-            .on_action(cx.listener(
-                |workspace, _: &OpenPreviewToTheSide, window, cx| {
-                    if let Some(editor) =
-                        Self::resolve_active_item_as_tabular_data_editor(workspace, cx)
-                    {
-                        let pane = workspace.active_pane().clone();
-                        Self::open_preview_to_the_side_of_pane(workspace, editor, pane, window, cx);
-                    }
-                },
-            ))
+        workspace.register_action(|workspace, _: &OpenPreview, window, cx| {
+            if let Some(item) = workspace.item_for_action(window, cx)
+                && let Some(editor) = item.act_as::<Editor>(cx)
+                && Self::is_tabular_data_file(&editor, cx)
+                && let Some(pane) = workspace.pane_for_item_id(item.item_id())
+            {
+                Self::open_preview_in_pane(editor, pane, window, cx);
+            }
+        });
+
+        workspace.register_action(|workspace, _: &OpenPreviewToTheSide, window, cx| {
+            if let Some(editor) = Self::resolve_active_item_as_tabular_data_editor(workspace, cx) {
+                let pane = workspace.active_pane().clone();
+                Self::open_preview_to_the_side_of_pane(workspace, editor, pane, window, cx);
+            }
         });
     }
 
@@ -281,7 +276,12 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/project"),
-            json!({ "inside.csv": "a,b\n1,2\n", "inside.jsonl": "{}\n", "inside.txt": "plain" }),
+            json!({
+                "inside.csv": "a,b\n1,2\n",
+                "inside.jsonl": "{}\n",
+                "inside.txt": "plain",
+                "data.txt": "name,count\npen,3",
+            }),
         )
         .await;
         fs.insert_tree(
@@ -296,6 +296,7 @@ mod tests {
             (path!("/project/inside.csv"), true),
             (path!("/project/inside.jsonl"), true),
             (path!("/project/inside.txt"), false),
+            (path!("/project/data.txt"), true),
             (path!("/elsewhere/outside.csv"), true),
             (path!("/elsewhere/outside.NDJSON"), true),
             (path!("/elsewhere/outside.txt"), false),
@@ -311,6 +312,94 @@ mod tests {
                 cx.update(|cx| TabularDataPreviewPane::is_tabular_data_file(&editor, cx));
             assert_eq!(is_tabular, expected, "{abs_path}");
         }
+    }
+
+    #[gpui::test]
+    fn spreadsheet_action_for_pasted_csv(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (editor, cx) = cx.add_window_view(Editor::multi_line);
+        for (text, expected) in [
+            ("ordinary text", false),
+            ("a,b\nnotes", false),
+            ("\"one,two\"\n\"three,four\"", false),
+            ("name,id\n\"Lee,\nSam\",7", true),
+            ("a,b,c\n1,,3\n", true),
+        ] {
+            let offered = editor.update_in(cx, |editor, window, cx| {
+                editor.set_text(text, window, cx);
+                editor
+                    .tab_extra_context_menu_actions(window, cx)
+                    .iter()
+                    .any(|(label, _)| label.as_ref() == "Open Spreadsheet")
+            });
+            assert_eq!(offered, expected, "{text}");
+            assert_eq!(
+                cx.update(|_, cx| TabularDataPreviewPane::is_tabular_data_file(&editor, cx)),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn open_spreadsheet_from_inactive_csv_tab(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, VisualTestContext};
+
+        init_test(cx);
+        cx.update(crate::init);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ "people.CSV": "name,id\n\"Lee, Sam\",7\n", "notes.txt": "Notes" }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) = cx
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |root, _| root.workspace().clone());
+
+        for path in [path!("/project/people.CSV"), path!("/project/notes.txt")] {
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(path.into(), Default::default(), window, cx)
+                })
+                .await
+                .expect("open source tab");
+        }
+        cx.run_until_parked();
+
+        let open_spreadsheet = |cx: &mut VisualTestContext| {
+            let tab = cx.debug_bounds("TAB-0").expect("CSV tab").center();
+            cx.simulate_mouse_down(tab, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(tab, MouseButton::Right, Modifiers::default());
+            cx.run_until_parked();
+            let entry = cx
+                .debug_bounds("MENU_ITEM-Open Spreadsheet")
+                .expect("spreadsheet action")
+                .center();
+            cx.simulate_click(entry, Modifiers::default());
+            cx.run_until_parked();
+
+            workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace.active_item_as::<TabularDataPreviewPane>(cx)
+                })
+                .expect("active spreadsheet")
+        };
+
+        let preview = open_spreadsheet(cx);
+        preview.read_with(cx, |preview, cx| {
+            let contents = &preview.table.read(cx).engine.contents;
+            assert_eq!(contents.number_of_cols, 2);
+            assert_eq!(contents.rows.len(), 1);
+            let name = contents
+                .rows
+                .first()
+                .and_then(|row| row.get(0usize))
+                .and_then(|cell| cell.display_value());
+            assert_eq!(name.map(|value| value.as_ref()), Some("Lee, Sam"));
+        });
+        assert_eq!(open_spreadsheet(cx), preview);
     }
 
     #[gpui::test(iterations = 20)]

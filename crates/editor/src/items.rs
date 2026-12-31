@@ -69,6 +69,7 @@ use workspace::{
 };
 use zed_actions::preview::{
     markdown::OpenPreview as OpenMarkdownPreview, svg::OpenPreview as OpenSvgPreview,
+    tabular_data::OpenPreview as OpenTabularDataPreview,
 };
 
 pub const MAX_TAB_TITLE_LEN: usize = 24;
@@ -1210,23 +1211,16 @@ impl Item for Editor {
     ) -> Vec<(SharedString, Box<dyn gpui::Action>)> {
         let mut actions = Vec::new();
 
-        let is_markdown = self
-            .buffer()
-            .read(cx)
-            .as_singleton()
-            .and_then(|buffer| buffer.read(cx).language())
+        let Some(buffer) = self.buffer().read(cx).as_singleton() else {
+            return actions;
+        };
+        let buffer = buffer.read(cx);
+        let is_markdown = buffer
+            .language()
             .is_some_and(|language| language.name().as_ref() == "Markdown");
-
-        let is_svg = self
-            .buffer()
-            .read(cx)
-            .as_singleton()
-            .and_then(|buffer| buffer.read(cx).file())
-            .is_some_and(|file| {
-                std::path::Path::new(file.file_name(cx))
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
-            });
+        let extension = buffer
+            .file()
+            .and_then(|file| Path::new(file.file_name(cx)).extension());
 
         if is_markdown {
             actions.push((
@@ -1235,10 +1229,17 @@ impl Item for Editor {
             ));
         }
 
-        if is_svg {
+        if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
             actions.push((
                 "Open SVG Preview".into(),
                 Box::new(OpenSvgPreview) as Box<dyn gpui::Action>,
+            ));
+        }
+
+        if self.is_csv(cx) {
+            actions.push((
+                "Open Spreadsheet".into(),
+                Box::new(OpenTabularDataPreview) as Box<dyn gpui::Action>,
             ));
         }
 
@@ -1632,6 +1633,51 @@ fn clip_ranges<'a>(
 impl EventEmitter<SearchEvent> for Editor {}
 
 impl Editor {
+    pub fn is_csv(&self, cx: &App) -> bool {
+        let Some(buffer) = self.buffer().read(cx).as_singleton() else {
+            return false;
+        };
+        let buffer = buffer.read(cx);
+        let extension = buffer
+            .file()
+            .and_then(|file| Path::new(file.file_name(cx)).extension());
+        if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("csv")) {
+            return true;
+        }
+        if let Some(language) = buffer.language()
+            && *language != *PLAIN_TEXT
+        {
+            return language.name().as_ref().eq_ignore_ascii_case("csv");
+        }
+        if extension.is_some_and(|ext| !ext.eq_ignore_ascii_case("txt")) {
+            return false;
+        }
+
+        // Bound the work for untitled and plain text buffers. Count separators
+        // outside quotes so embedded commas and newlines don't split records.
+        let mut quoted = false;
+        let mut separators = 0;
+        let mut header_separators = None;
+        for character in buffer.chars().chain(['\n']).take(8192) {
+            match character {
+                '"' => quoted = !quoted,
+                ',' if !quoted => separators += 1,
+                '\n' if !quoted => {
+                    if let Some(expected) = header_separators {
+                        return separators == expected;
+                    }
+                    if separators == 0 {
+                        return false;
+                    }
+                    header_separators = Some(separators);
+                    separators = 0;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Panes keep increasing `detail` until tabs for files with the same name look different.
     pub fn tab_description(&self, detail: usize, cx: &App) -> Option<SharedString> {
         let path = path_for_buffer(&self.buffer, detail, false, cx)?;

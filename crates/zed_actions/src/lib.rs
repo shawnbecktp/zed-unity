@@ -913,6 +913,20 @@ pub mod preview {
             ]
         );
     }
+
+    pub mod tabular_data {
+        use gpui::actions;
+
+        actions!(
+            tabular_data,
+            [
+                /// Opens a spreadsheet preview for the current file.
+                OpenPreview,
+                /// Opens a spreadsheet preview in a split pane.
+                OpenPreviewToTheSide,
+            ]
+        );
+    }
 }
 
 pub mod agents_sidebar {
