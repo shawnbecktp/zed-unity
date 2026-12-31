@@ -104,6 +104,50 @@ impl ResizableColumnsState {
         self.resize_behavior[col_idx] = resize_behavior;
     }
 
+    /// Range within the unpinned columns, including one column of overscan on each side.
+    pub fn visible_columns(
+        &self,
+        pinned: usize,
+        scroll: &ScrollHandle,
+        window: &Window,
+    ) -> Range<usize> {
+        let widths = self.widths.as_slice().get(pinned..).unwrap_or_default();
+        let left = -scroll.offset().x;
+        let right = left + window.viewport_size().width;
+        let mut x = px(0.);
+        let mut start = 0;
+        for (index, width) in widths.iter().enumerate() {
+            if x > right {
+                return start..index + 1;
+            }
+            x += width.to_pixels(window.rem_size());
+            if x < left {
+                start = index;
+            }
+        }
+        start..widths.len()
+    }
+
+    pub fn move_column(&mut self, from: usize, to: usize) {
+        let range = from.min(to)..=from.max(to);
+        if from.max(to) >= self.cols() || from == to {
+            return;
+        }
+        fn rotate<T>(values: &mut [T], forward: bool) {
+            if forward {
+                values.rotate_left(1);
+            } else {
+                values.rotate_right(1);
+            }
+        }
+        rotate(
+            &mut self.initial_widths.as_mut_slice()[range.clone()],
+            from < to,
+        );
+        rotate(&mut self.widths.as_mut_slice()[range.clone()], from < to);
+        rotate(&mut self.resize_behavior.as_mut_slice()[range], from < to);
+    }
+
     pub fn reset_column_to_initial_width(&mut self, col_idx: usize) {
         self.widths[col_idx] = self.initial_widths[col_idx];
     }

@@ -10,7 +10,8 @@ use std::{
 
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
-    BackgroundExecutor, DismissEvent, ElementId, Entity, Focusable, ForegroundExecutor, Task,
+    AppContext, BackgroundExecutor, DismissEvent, ElementId, Entity, Focusable, ForegroundExecutor,
+    Task,
 };
 use picker::{Picker, PickerDelegate};
 use ui::{
@@ -539,6 +540,24 @@ impl PickerDelegate for ColumnFilterDelegate {
     }
 }
 
+#[derive(Clone)]
+struct ColumnDrag {
+    table: gpui::EntityId,
+    column: AnyColumn,
+    label: SharedString,
+}
+
+impl Render for ColumnDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(cx.theme().colors().elevated_surface_background)
+            .child(Label::new(self.label.clone()).single_line())
+    }
+}
+
 impl TableView {
     /// Create header for data, which is orderable with text on the left and sort button on the right
     pub(crate) fn create_header_element_with_sort_button(
@@ -563,7 +582,26 @@ impl TableView {
         } else {
             px(20.)
         };
+        let table = cx.entity_id();
+        let editable = self.sheet.as_ref().is_some_and(|sheet| sheet.editable());
         h_flex()
+            .when(editable, |div| {
+                div.drag_over::<ColumnDrag>(move |style, drag, _, cx| {
+                    if drag.table == table && drag.column != col_idx {
+                        style.bg(cx.theme().colors().drop_target_background)
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(
+                    move |view, drag: &ColumnDrag, window, cx| {
+                        if drag.table == table {
+                            view.focus_handle.focus(window, cx);
+                            view.move_column(drag.column, col_idx, cx);
+                        }
+                    },
+                ))
+            })
             .group(group_name.clone())
             .relative()
             .overflow_hidden()
@@ -591,8 +629,37 @@ impl TableView {
                 with_copy_on_right_click(
                     header_text_cell,
                     header_text,
-                    "Right click to copy column name",
+                    if editable {
+                        "Drag to move · Double-click to edit · Right-click to copy"
+                    } else {
+                        "Right click to copy column name"
+                    },
                 )
+                .debug_selector(|| format!("sheet-header-{}", col_idx.0))
+                .when(editable, |div| {
+                    div.cursor_grab()
+                        .on_drag(
+                            ColumnDrag {
+                                table,
+                                column: col_idx,
+                                label: displayed_header.clone(),
+                            },
+                            |drag, _, _, cx| cx.new(|_| drag.clone()),
+                        )
+                        .on_click(
+                            cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                                view.click_cell(
+                                    crate::table_data_engine::Cell {
+                                        record: 0,
+                                        column: col_idx,
+                                    },
+                                    event.click_count() > 1,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                })
                 .child(displayed_header)
             })
             .child(

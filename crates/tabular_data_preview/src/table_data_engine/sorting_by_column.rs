@@ -1,6 +1,6 @@
-use ui::table_row::TableRow;
+use super::{Cell, Edits, value};
 
-use crate::types::{AnyColumn, DataRow, TableCell};
+use crate::types::{AnyColumn, DataRow, TableLikeContent};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum SortDirection {
@@ -17,33 +17,19 @@ pub struct AppliedSorting {
     pub direction: SortDirection,
 }
 
-pub fn sort_data_rows(
-    content_rows: &[TableRow<TableCell>],
-    mut data_row_ids: Vec<DataRow>,
+pub(super) fn sort_data_rows(
+    contents: &TableLikeContent,
+    edits: &Edits,
+    rows: &mut [DataRow],
     sorting: AppliedSorting,
-) -> Vec<DataRow> {
-    data_row_ids.sort_by(|&a, &b| {
-        let row_a = &content_rows[*a];
-        let row_b = &content_rows[*b];
-
-        // TODO: Decide how to handle nulls (on top or on bottom)
-        let val_a = row_a
-            .get(sorting.col_idx)
-            .and_then(|tc| tc.display_value())
-            .map(|tc| tc.as_str())
-            .unwrap_or("");
-        let val_b = row_b
-            .get(sorting.col_idx)
-            .and_then(|tc| tc.display_value())
-            .map(|tc| tc.as_str())
-            .unwrap_or("");
-
-        let cmp = val_a.cmp(val_b);
-        match sorting.direction {
-            SortDirection::Asc => cmp,
-            SortDirection::Desc => cmp.reverse(),
-        }
+) {
+    let key = |row| {
+        value(contents, edits, Cell::data(row, sorting.col_idx))
+            .map(|text| text.as_str())
+            .unwrap_or_default()
+    };
+    rows.sort_by(|&a, &b| match sorting.direction {
+        SortDirection::Asc => key(a).cmp(key(b)),
+        SortDirection::Desc => key(b).cmp(key(a)),
     });
-
-    data_row_ids
 }

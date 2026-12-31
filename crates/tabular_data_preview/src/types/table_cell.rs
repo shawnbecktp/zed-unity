@@ -1,14 +1,8 @@
-use text::Anchor;
+use std::ops::Range;
 use ui::SharedString;
 
-/// Position of a cell within the source buffer
-#[derive(Clone, Debug)]
-pub struct CellContentSpan {
-    /// Start anchor of the cell content in the source buffer
-    pub start: Anchor,
-    /// End anchor of the cell content in the source buffer
-    pub end: Anchor,
-}
+/// Byte offsets in the immutable snapshot this table was parsed from.
+pub type CellContentSpan = Range<usize>;
 
 /// A table cell with its content and position in the source buffer
 #[derive(Clone, Debug)]
@@ -27,21 +21,9 @@ pub enum TableCell {
 }
 
 impl TableCell {
-    /// Create a TableCell with buffer position tracking
-    pub fn from_buffer_position(
-        content: SharedString,
-        start_offset: usize,
-        end_offset: usize,
-        buffer_snapshot: &text::BufferSnapshot,
-    ) -> Self {
-        let start_anchor = buffer_snapshot.anchor_before(start_offset);
-        let end_anchor = buffer_snapshot.anchor_after(end_offset);
-
+    pub fn from_buffer_position(content: SharedString, start: usize, end: usize) -> Self {
         Self::Real {
-            position: CellContentSpan {
-                start: start_anchor,
-                end: end_anchor,
-            },
+            position: start..end,
             cached_value: content,
         }
     }

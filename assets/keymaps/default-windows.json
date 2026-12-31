@@ -1750,4 +1750,17 @@
       "escape": "tabular_data::ClearSelection",
     },
   },
+  {
+    "context": "Spreadsheet",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "tabular_data::EditCell",
+      "tab": "tabular_data::NextCell",
+      "shift-tab": "tabular_data::PreviousCell",
+      "escape": "tabular_data::CancelEdit",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+    },
+  },
 ]

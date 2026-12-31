@@ -63,11 +63,8 @@ impl From<usize> for DataRow {
 }
 
 ///// Columns /////
-/// Data column position in the table. 0-based
-///
-/// Currently represents both display and data coordinate systems since
-/// column reordering is not yet implemented. When column reordering is added,
-/// this will need to be split into `DisplayColumn` and `DataColumn` types.
+/// Zero-based column index. Cell selections, sort keys and filters use source
+/// columns. The renderer translates visual positions through the sheet order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AnyColumn(pub usize);
 

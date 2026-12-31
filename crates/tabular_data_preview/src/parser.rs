@@ -137,6 +137,7 @@ impl TabularDataPreviewPane {
             };
 
             let instant = Instant::now();
+            let source = (format == TabularFormat::Csv).then(|| buffer_snapshot.clone());
             let parsed_contents = cx
                 .background_spawn(async move { format.parse(&buffer_snapshot) })
                 .await;
@@ -164,9 +165,17 @@ impl TabularDataPreviewPane {
                         .performance_metrics
                         .timings
                         .insert("Parsing", (parse_duration, Instant::now()));
-                    // `set_contents` recomputes filters/widths/mapping and clears the loading state.
+                    table.sheet = source.map(|snapshot| {
+                        crate::spreadsheet::Spreadsheet::new(
+                            snapshot,
+                            parsed_contents.number_of_cols,
+                            editor.read(cx).read_only(cx),
+                        )
+                    });
+                    table.selection = None;
                     table.set_contents(parsed_contents, cx);
                 });
+                cx.emit(workspace::item::ItemEvent::UpdateTab);
                 cx.notify();
             })
         })
@@ -223,7 +232,6 @@ fn from_json_lines(buffer_snapshot: &BufferSnapshot) -> anyhow::Result<TableLike
                         compact_json(raw).into(),
                         start,
                         start + raw.len(),
-                        buffer_snapshot,
                     ))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
@@ -280,7 +288,6 @@ pub fn from_buffer_with_delimiter(
     if parsed_cells_with_positions.is_empty() {
         return TableLikeContent::default();
     }
-    let raw_headers = parsed_cells_with_positions[0].clone();
 
     // Calculating the longest row, as the data might have fewer headers than max row width
     let Some(max_number_of_cols) = parsed_cells_with_positions.iter().map(|r| r.len()).max() else {
@@ -288,12 +295,11 @@ pub fn from_buffer_with_delimiter(
     };
 
     // Convert to TableCell objects with buffer positions
-    let headers = create_table_row(&buffer_snapshot, max_number_of_cols, raw_headers);
+    let mut records = parsed_cells_with_positions.into_iter();
+    let headers = create_table_row(max_number_of_cols, records.next().unwrap_or_default());
 
-    let rows = parsed_cells_with_positions
-        .into_iter()
-        .skip(1)
-        .map(|row| create_table_row(&buffer_snapshot, max_number_of_cols, row))
+    let rows = records
+        .map(|row| create_table_row(max_number_of_cols, row))
         .collect();
 
     let row_line_numbers = line_numbers.into_iter().skip(1).collect();
@@ -316,169 +322,62 @@ fn parse_delimited_text_with_positions(
 ) {
     let mut rows = Vec::new();
     let mut line_numbers = Vec::new();
-    let mut current_row: Vec<(SharedString, std::ops::Range<usize>)> = Vec::new();
-    let mut current_field = String::new();
-    let mut field_start_offset = 0;
-    let mut current_offset = 0;
-    let mut in_quotes = false;
-    let mut current_line = 1; // 1-based line numbering
-    let mut row_start_line = 1;
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        let char_byte_len = ch.len_utf8();
-
-        match ch {
-            '"' => {
-                if in_quotes {
-                    if chars.peek() == Some(&'"') {
-                        // Escaped quote
-                        chars.next();
-                        current_field.push('"');
-                        current_offset += 1; // Skip the second quote
+    let mut row = Vec::new();
+    let mut quoted = false;
+    let mut line = 1;
+    let mut first_line = 1;
+    let mut start = text.len() - text.trim_start_matches('\u{feff}').len();
+    let mut chars = text.char_indices().peekable();
+    // Keep the complete raw field span (including both quotes and empty fields).
+    // Save can then move untouched fields verbatim, without re-encoding them.
+    loop {
+        let (offset, ch) = chars.next().unwrap_or((text.len(), '\n'));
+        if ch == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        let newline = matches!(ch, '\r' | '\n');
+        let crlf = ch == '\r' && chars.next_if(|(_, c)| *c == '\n').is_some();
+        if (newline || ch == delimiter) && (!quoted || offset == text.len()) {
+            let raw = &text[start..offset];
+            let value = match raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                Some(inner) => inner.replace("\"\"", "\"").into(),
+                None => SharedString::from(raw.to_owned()),
+            };
+            row.push((value, start..offset));
+            start = offset + ch.len_utf8() + usize::from(crlf);
+            if newline {
+                if row.len() > 1 || !raw.trim().is_empty() {
+                    rows.push(std::mem::take(&mut row));
+                    line_numbers.push(if first_line == line {
+                        LineNumber::Line(line)
                     } else {
-                        // End of quoted field
-                        in_quotes = false;
-                    }
+                        LineNumber::LineRange(first_line, line)
+                    });
                 } else {
-                    // Start of quoted field
-                    in_quotes = true;
-                    if current_field.is_empty() {
-                        // Include the opening quote in the range
-                        field_start_offset = current_offset;
-                    }
+                    row.clear();
                 }
-            }
-            c if c == delimiter && !in_quotes => {
-                // Field separator
-                let field_end_offset = current_offset;
-                if current_field.is_empty() && !in_quotes {
-                    field_start_offset = current_offset;
-                }
-                current_row.push((
-                    current_field.clone().into(),
-                    field_start_offset..field_end_offset,
-                ));
-                current_field.clear();
-                field_start_offset = current_offset + char_byte_len;
-            }
-            '\n' => {
-                current_line += 1;
-                if !in_quotes {
-                    // Row separator (only when not inside quotes)
-                    let field_end_offset = current_offset;
-                    if current_field.is_empty() && current_row.is_empty() {
-                        field_start_offset = 0;
-                    }
-                    current_row.push((
-                        current_field.clone().into(),
-                        field_start_offset..field_end_offset,
-                    ));
-                    current_field.clear();
-
-                    // Only add non-empty rows
-                    if !current_row.is_empty()
-                        && !current_row.iter().all(|(field, _)| field.trim().is_empty())
-                    {
-                        rows.push(current_row);
-                        // Add line number info for this row
-                        let line_info = if row_start_line == current_line - 1 {
-                            LineNumber::Line(row_start_line)
-                        } else {
-                            LineNumber::LineRange(row_start_line, current_line - 1)
-                        };
-                        line_numbers.push(line_info);
-                    }
-                    current_row = Vec::new();
-                    row_start_line = current_line;
-                    field_start_offset = current_offset + char_byte_len;
-                } else {
-                    // Newline inside quotes - preserve it
-                    current_field.push(ch);
-                }
-            }
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    // Handle Windows line endings (\r\n): account for \r byte, let \n be handled next
-                    current_offset += char_byte_len;
-                    continue;
-                } else {
-                    // Standalone \r
-                    current_line += 1;
-                    if !in_quotes {
-                        // Row separator (only when not inside quotes)
-                        let field_end_offset = current_offset;
-                        current_row.push((
-                            current_field.clone().into(),
-                            field_start_offset..field_end_offset,
-                        ));
-                        current_field.clear();
-
-                        // Only add non-empty rows
-                        if !current_row.is_empty()
-                            && !current_row.iter().all(|(field, _)| field.trim().is_empty())
-                        {
-                            rows.push(current_row);
-                            // Add line number info for this row
-                            let line_info = if row_start_line == current_line - 1 {
-                                LineNumber::Line(row_start_line)
-                            } else {
-                                LineNumber::LineRange(row_start_line, current_line - 1)
-                            };
-                            line_numbers.push(line_info);
-                        }
-                        current_row = Vec::new();
-                        row_start_line = current_line;
-                        field_start_offset = current_offset + char_byte_len;
-                    } else {
-                        // \r inside quotes - preserve it
-                        current_field.push(ch);
-                    }
-                }
-            }
-            _ => {
-                if current_field.is_empty() && !in_quotes {
-                    field_start_offset = current_offset;
-                }
-                current_field.push(ch);
+                first_line = line + 1;
             }
         }
-
-        current_offset += char_byte_len;
-    }
-
-    // Add the last field and row if not empty
-    if !current_field.is_empty() || !current_row.is_empty() {
-        let field_end_offset = current_offset;
-        current_row.push((
-            current_field.clone().into(),
-            field_start_offset..field_end_offset,
-        ));
-    }
-    if !current_row.is_empty() && !current_row.iter().all(|(field, _)| field.trim().is_empty()) {
-        rows.push(current_row);
-        // Add line number info for the last row
-        let line_info = if row_start_line == current_line {
-            LineNumber::Line(row_start_line)
-        } else {
-            LineNumber::LineRange(row_start_line, current_line)
-        };
-        line_numbers.push(line_info);
+        if offset == text.len() {
+            break;
+        }
+        if newline {
+            line += 1;
+        }
     }
 
     (rows, line_numbers)
 }
 
 fn create_table_row(
-    buffer_snapshot: &BufferSnapshot,
     max_number_of_cols: usize,
     row: Vec<(SharedString, std::ops::Range<usize>)>,
 ) -> TableRow<TableCell> {
     let mut raw_row = row
         .into_iter()
-        .map(|(content, range)| {
-            TableCell::from_buffer_position(content, range.start, range.end, &buffer_snapshot)
-        })
+        .map(|(content, range)| TableCell::from_buffer_position(content, range.start, range.end))
         .collect::<Vec<_>>();
 
     let append_elements = max_number_of_cols - raw_row.len();
@@ -494,7 +393,7 @@ fn create_table_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use text::{Buffer, BufferId, ReplicaId, ToOffset};
+    use text::{Buffer, BufferId, ReplicaId};
 
     fn snapshot(text: &str) -> anyhow::Result<BufferSnapshot> {
         let buffer_id = BufferId::new(1).context("invalid test buffer ID")?;
@@ -603,11 +502,8 @@ mod tests {
             let TableCell::Real { position, .. } = cell else {
                 anyhow::bail!("expected a source-backed cell");
             };
-            assert_eq!(position.start.to_offset(&snapshot), expected_start);
-            assert_eq!(
-                position.end.to_offset(&snapshot),
-                expected_start + "\"🦀\"".len()
-            );
+            assert_eq!(position.start, expected_start);
+            assert_eq!(position.end, expected_start + "\"🦀\"".len());
         }
         assert_eq!(
             values(parsed.rows.last().context("missing last row")?),

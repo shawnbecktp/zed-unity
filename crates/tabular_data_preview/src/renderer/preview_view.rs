@@ -1,6 +1,7 @@
 use ui::{SpinnerLabel, div, prelude::*};
 
-use crate::TableView;
+use crate::{CancelEdit, EditCell, NextCell, PreviousCell, TableView};
+use editor::actions::{Backtab, Cancel, Newline, Redo, Tab, Undo};
 
 use super::settings::settings_popover_menu;
 
@@ -18,7 +19,53 @@ impl Render for TableView {
         }
         let render_prep_start = std::time::Instant::now();
         let table_with_settings = v_flex()
-            .key_context("TableView")
+            .key_context(if self.sheet.is_some() {
+                "TableView Spreadsheet"
+            } else {
+                "TableView"
+            })
+            .when(self.sheet.is_some(), |div| {
+                div.on_action(cx.listener(|view, _: &Undo, _, cx| view.history(true, cx)))
+                    .on_action(cx.listener(|view, _: &Redo, _, cx| view.history(false, cx)))
+                    .on_action(cx.listener(|view, _: &EditCell, window, cx| {
+                        if view.is_editing() {
+                            view.end_input(true, window, cx)
+                        } else {
+                            view.edit_selected(window, cx)
+                        }
+                    }))
+                    .on_action(cx.listener(|view, _: &NextCell, window, cx| {
+                        view.tab_cell(false, window, cx)
+                    }))
+                    .on_action(cx.listener(|view, _: &PreviousCell, window, cx| {
+                        view.tab_cell(true, window, cx)
+                    }))
+                    .on_action(cx.listener(|view, _: &CancelEdit, window, cx| {
+                        if view.is_editing() {
+                            view.end_input(false, window, cx)
+                        } else {
+                            view.clear_selection(&crate::ClearSelection, window, cx)
+                        }
+                    }))
+            })
+            .when(self.is_editing(), |div| {
+                div.capture_action(cx.listener(|view, _: &Newline, window, cx| {
+                    cx.stop_propagation();
+                    view.end_input(true, window, cx);
+                }))
+                .capture_action(cx.listener(|view, _: &Tab, window, cx| {
+                    cx.stop_propagation();
+                    view.tab_cell(false, window, cx);
+                }))
+                .capture_action(cx.listener(|view, _: &Backtab, window, cx| {
+                    cx.stop_propagation();
+                    view.tab_cell(true, window, cx);
+                }))
+                .capture_action(cx.listener(|view, _: &Cancel, window, cx| {
+                    cx.stop_propagation();
+                    view.end_input(false, window, cx);
+                }))
+            })
             .size_full()
             .bg(theme.colors().editor_background)
             .track_focus(&self.focus_handle)
@@ -60,7 +107,7 @@ impl Render for TableView {
                         )
                         .into_any_element()
                 } else {
-                    self.create_table(&self.column_widths, cx)
+                    self.create_table(&self.column_widths, window, cx)
                 }
             });
         self.performance_metrics.timings.insert(

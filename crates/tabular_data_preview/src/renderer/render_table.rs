@@ -1,4 +1,4 @@
-use crate::types::TableCell;
+use crate::{table_data_engine::Cell, types::TableCell};
 use gpui::{AnyElement, Entity, Hsla};
 use std::ops::Range;
 use ui::{ColumnWidthConfig, ResizableColumnsState, Table, UncheckedTableRow, div, prelude::*};
@@ -13,28 +13,40 @@ impl TableView {
     pub(crate) fn create_table(
         &self,
         current_widths: &Entity<ResizableColumnsState>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row_count = self.engine.d2d_mapping().visible_row_count();
         let cols = current_widths.read(cx).cols();
         let mut headers = Vec::with_capacity(cols);
+        let visible = current_widths.read(cx).visible_columns(
+            1,
+            &self
+                .table_interaction_state
+                .read(cx)
+                .horizontal_scroll_handle,
+            window,
+        );
 
         headers.push(self.create_row_identifier_header(cx));
 
         for i in 0..(cols - 1) {
+            let column = self.source_column(i);
+            let cell = Cell { record: 0, column };
+            if let Some(input) = self.sheet.as_ref().and_then(|sheet| sheet.editor(cell)) {
+                headers.push(input.into_any_element());
+                continue;
+            }
+            if !visible.contains(&i) {
+                headers.push(gpui::Empty.into_any_element());
+                continue;
+            }
             let header_text = self
                 .engine
-                .contents
-                .headers
-                .get(AnyColumn(i))
-                .and_then(|h| h.display_value().cloned())
+                .value(cell)
+                .cloned()
                 .unwrap_or_else(|| format!("Col {}", i + 1).into());
-
-            headers.push(self.create_header_element_with_sort_button(
-                header_text,
-                cx,
-                AnyColumn::from(i),
-            ));
+            headers.push(self.create_header_element_with_sort_button(header_text, cx, column));
         }
 
         Table::new(cols)
@@ -53,7 +65,7 @@ impl TableView {
                                 // The mapping may be transiently stale while a filter/sort task is in-flight. Return an empty row rather than panicking
                                 Self::render_single_table_row(
                                     this,
-                                    cols,
+                                    &visible,
                                     DisplayRow(display_row),
                                     row_identifier_text_color,
                                     this.row_height,
@@ -75,7 +87,7 @@ impl TableView {
                                     .filter_map(|display_index| {
                                         Self::render_single_table_row(
                                             this,
-                                            cols,
+                                            &visible,
                                             DisplayRow(display_index),
                                             row_identifier_text_color,
                                             row_height,
@@ -96,7 +108,7 @@ impl TableView {
     /// Used both by UniformList and VariableRowHeightList
     fn render_single_table_row(
         this: &TableView,
-        cols: usize,
+        visible: &Range<usize>,
         display_row: DisplayRow,
         row_identifier_text_color: Hsla,
         row_height: Pixels,
@@ -106,29 +118,44 @@ impl TableView {
         let data_row = this.engine.d2d_mapping().get_data_row(display_row)?;
         let row = this.engine.contents.get_row(data_row)?;
 
-        let selection_bounds = this
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.display_bounds(this.engine.d2d_mapping()));
+        let selection_bounds = this.selection.as_ref().and_then(|selection| {
+            selection.display_bounds(this.engine.d2d_mapping(), |col| this.display_column(col))
+        });
 
-        let mut elements = Vec::with_capacity(cols);
+        let mut elements = Vec::with_capacity(this.engine.contents.number_of_cols + 1);
         elements.push(this.create_row_identifier_cell(display_row, data_row, cx)?);
 
         // Remaining columns: actual table data
-        for col in (0..this.engine.contents.number_of_cols).map(AnyColumn) {
-            let table_cell = row.expect_get(col);
-
-            // TODO: Introduce `<null>` cell type
-            let cell_content = table_cell.display_value().cloned().unwrap_or_default();
-
-            let display_cell_id = DisplayCellId::new(display_row, col);
+        for display in 0..this.engine.contents.number_of_cols {
+            let col = this.source_column(display);
+            let table_cell = row.get(col)?;
+            let cell_id = Cell::data(data_row, col);
+            if let Some(input) = this.sheet.as_ref().and_then(|sheet| sheet.editor(cell_id)) {
+                elements.push(
+                    div()
+                        .w_full()
+                        .min_h(row_height)
+                        .border_1()
+                        .border_color(cx.theme().colors().border_focused)
+                        .child(input)
+                        .into_any_element(),
+                );
+                continue;
+            }
+            // Empty slots preserve scroll geometry without constructing offscreen text, handlers or tooltips.
+            if !visible.contains(&display) {
+                elements.push(gpui::Empty.into_any_element());
+                continue;
+            }
+            let cell_content = this.engine.value(cell_id).cloned().unwrap_or_default();
+            let display_cell_id = DisplayCellId::new(display_row, AnyColumn(display));
             let data_cell_id = DataCellId::new(data_row, col);
 
             let is_in_selection =
                 selection_bounds
                     .as_ref()
                     .is_some_and(|(row_range, col_range)| {
-                        row_range.contains(&display_row.0) && col_range.contains(&col.0)
+                        row_range.contains(&display_row.0) && col_range.contains(&display)
                     });
 
             let is_focus_cell = this
@@ -155,8 +182,9 @@ impl TableView {
                             .overflow_hidden()
                     },
                 )
-                .child(TableView::create_selectable_cell(
+                .child(this.create_selectable_cell(
                     display_cell_id,
+                    cell_id,
                     cell_content,
                     this.settings.vertical_alignment,
                     cx,
@@ -170,11 +198,7 @@ impl TableView {
                         parent.child(div().text_color(row_identifier_text_color).child(
                             match table_cell {
                                 TableCell::Real { position: pos, .. } => {
-                                    let slv = pos.start.timestamp().value;
-                                    let so = pos.start.offset;
-                                    let elv = pos.end.timestamp().value;
-                                    let eo = pos.end.offset;
-                                    format!("Pos {so}(L{slv})-{eo}(L{elv})")
+                                    format!("Bytes {}–{}", pos.start, pos.end)
                                 }
                                 TableCell::Virtual => "Virtual cell".into(),
                                 TableCell::Generated(_) => "Generated cell".into(),

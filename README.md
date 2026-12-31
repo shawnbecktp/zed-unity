@@ -7,7 +7,11 @@ This fork includes UnityEvent reference navigation and keeps the Agent panel for
 
 Press **Shift** twice to open **Search Everywhere**. Start typing to find files, symbols, editor actions, and text in your project. Use **Tab** or **Shift+Tab** to switch categories, **Enter** to open a result, and **Esc** to return. Alternate keymaps are available under **Base Keymap** in Settings.
 
-Right-click a CSV tab and choose **Open Spreadsheet** to view the first row as headers and the remaining rows as a table. Edit the source tab to update the preview. The same option appears for CSV pasted into an untitled or plain text tab when the first two records have matching column counts.
+Right-click a CSV tab and choose **Open Spreadsheet**. You can also paste CSV into an untitled or plain text tab when the first two records have matching column counts.
+
+Double-click a cell or column heading to edit it. **Enter** starts or finishes editing a selected cell, **Tab** moves to the next cell, and **Esc** cancels the current edit. Drag a column heading to change its position. **Undo** and **Redo** work for edits and column moves.
+
+Use **Save** in the spreadsheet tab to write the values and column order to the CSV. Sorting and filtering only affect the view. The spreadsheet follows source edits until you have pending spreadsheet changes. Save those changes before editing the source tab to avoid a conflict.
 
 Middle-click a symbol to open a quick usages modal with file paths, line numbers, and highlighted code snippets. Filter the list, press Enter to open a usage, or choose **Open in tab** to show all references in the full dedicated tab view.
 

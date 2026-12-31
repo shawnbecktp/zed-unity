@@ -65,12 +65,11 @@ impl TableView {
             .engine
             .contents
             .line_numbers
-            .iter()
+            .last()
             .map(|ln| match ln {
                 LineNumber::Line(n) => *n,
                 LineNumber::LineRange(_, end) => *end,
             })
-            .max()
             .unwrap_or_default();
 
         let digit_count = if max_line_number == 0 {
@@ -162,7 +161,10 @@ impl TableView {
             // Fall back to a sequential row number when there is no source line for this row (e.g.
             // content that did not originate from a text buffer, such as a database result set).
             RowIdentifiers::SrcLines => match self.engine.contents.line_numbers.get(*data_row) {
-                Some(line) => line
+                Some(line) => self
+                    .sheet
+                    .as_ref()
+                    .map_or(*line, |sheet| sheet.source_lines(data_row.0 + 1, *line))
                     .display_string(if self.settings.multiline_cells_effectively_enabled() {
                         RowIdentDisplayMode::Vertical
                     } else {

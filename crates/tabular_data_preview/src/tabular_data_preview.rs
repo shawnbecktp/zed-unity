@@ -1,25 +1,35 @@
 use editor::{Editor, EditorEvent};
 use gpui::{Action, AppContext, Entity, EventEmitter, FocusHandle, Focusable, Task, actions};
 
+use project::{Project, ProjectPath};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use spreadsheet::Spreadsheet;
 use ui::{SharedString, prelude::*};
-use workspace::{Item, Pane, Workspace};
+use workspace::{
+    Item, Pane, Workspace,
+    item::{ItemBufferKind, ItemEvent, SaveOptions},
+};
 
 use crate::parser::EditorState;
 
 pub use crate::table_view::{CellSelection, PerformanceMetrics, TableView};
 
+mod csv_save;
 mod parser;
 mod renderer;
 mod settings;
+mod spreadsheet;
 mod table_data_engine;
 mod table_view;
 pub mod types;
 
 pub use zed_actions::preview::tabular_data::{OpenPreview, OpenPreviewToTheSide};
 
-actions!(tabular_data, [ClearSelection]);
+actions!(
+    tabular_data,
+    [ClearSelection, EditCell, NextCell, PreviousCell, CancelEdit]
+);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +83,7 @@ pub struct TabularDataPreviewPane {
     /// Forwards the table's notifications so observers of this pane (e.g. `cx.condition` in
     /// tests, or anything watching for the mapping/list-state to settle) see them too.
     _table_subscription: gpui::Subscription,
+    was_dirty: bool,
 }
 
 pub fn init(cx: &mut App) {
@@ -160,8 +171,13 @@ impl TabularDataPreviewPane {
                 editor,
                 |this: &mut TabularDataPreviewPane, _editor, event: &EditorEvent, cx| {
                     match event {
-                        EditorEvent::Edited { .. } | EditorEvent::DirtyChanged => {
-                            this.parse_from_active_editor(true, cx);
+                        EditorEvent::Edited { .. }
+                        | EditorEvent::BufferEdited
+                        | EditorEvent::CapabilityChanged => {
+                            this.source_changed(cx);
+                        }
+                        EditorEvent::TitleChanged | EditorEvent::Saved => {
+                            cx.emit(ItemEvent::UpdateTab)
                         }
                         _ => {}
                     };
@@ -169,7 +185,32 @@ impl TabularDataPreviewPane {
             );
 
             let table = cx.new(|cx| TableView::new(window, cx));
-            let table_subscription = cx.observe(&table, |_, _, cx| cx.notify());
+            cx.subscribe(
+                &table,
+                |_: &mut Self, _, _: &spreadsheet::SheetEdited, cx| {
+                    cx.emit(ItemEvent::Edit);
+                },
+            )
+            .detach();
+            let table_subscription = cx.observe(&table, |view: &mut Self, table, cx| {
+                let dirty = view.is_dirty(cx);
+                if dirty != view.was_dirty {
+                    view.was_dirty = dirty;
+                    cx.emit(ItemEvent::UpdateTab);
+                }
+                if !dirty
+                    && !table.read(cx).is_editing()
+                    && table
+                        .read(cx)
+                        .sheet
+                        .as_ref()
+                        .is_some_and(|sheet| sheet.stale)
+                    && !view.is_parsing
+                {
+                    view.parse_from_active_editor(false, cx);
+                }
+                cx.notify();
+            });
 
             let mut view = TabularDataPreviewPane {
                 active_editor_state: EditorState {
@@ -182,11 +223,39 @@ impl TabularDataPreviewPane {
                 parse_error: None,
                 last_parse_end_time: None,
                 _table_subscription: table_subscription,
+                was_dirty: false,
             };
 
             view.parse_from_active_editor(false, cx);
             view
         })
+    }
+
+    fn source_changed(&mut self, cx: &mut Context<Self>) {
+        let editor = &self.editor_state().editor;
+        let snapshot = csv_save::snapshot(editor, cx);
+        let should_parse = self.table.update(cx, |table, cx| {
+            let editing = table.is_editing();
+            if let Some(sheet) = &mut table.sheet {
+                sheet.read_only = editor.read(cx).read_only(cx);
+                cx.notify();
+                if sheet.saving
+                    || snapshot
+                        .as_ref()
+                        .is_some_and(|current| csv_save::same_version(current, &sheet.current))
+                {
+                    return false;
+                }
+                if sheet.is_dirty() || editing {
+                    sheet.stale = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if should_parse {
+            self.parse_from_active_editor(true, cx);
+        }
     }
 
     pub(crate) fn editor_state(&self) -> &EditorState {
@@ -216,31 +285,168 @@ impl Focusable for TabularDataPreviewPane {
 
 impl Render for TabularDataPreviewPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(match &self.parse_error {
-            Some(error) => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .text_color(cx.theme().status().error)
-                .child(error.clone())
-                .into_any_element(),
-            None => self.table.clone().into_any_element(),
-        })
+        let stale = self
+            .table
+            .read(cx)
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.stale);
+        v_flex()
+            .size_full()
+            .when(stale, |view| {
+                view.child(
+                    h_flex()
+                        .w_full()
+                        .p_2()
+                        .gap_2()
+                        .bg(cx.theme().colors().panel_background)
+                        .child(Label::new(
+                            "CSV source changed. Saving is paused to protect your edits.",
+                        ))
+                        .child(
+                            Button::new("discard-sheet", "Discard Spreadsheet Edits").on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.table.update(cx, |table, cx| {
+                                        table.sheet = None;
+                                        cx.notify();
+                                    });
+                                    view.parse_from_active_editor(false, cx);
+                                }),
+                            ),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(match &self.parse_error {
+                        Some(error) => div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p_4()
+                            .text_color(cx.theme().status().error)
+                            .child(error.clone())
+                            .into_any_element(),
+                        None => self.table.clone().into_any_element(),
+                    }),
+            )
     }
 }
 
-impl EventEmitter<()> for TabularDataPreviewPane {}
+impl EventEmitter<ItemEvent> for TabularDataPreviewPane {}
 
 impl Item for TabularDataPreviewPane {
-    type Event = ();
+    type Event = ItemEvent;
+
+    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
+        f(*event);
+    }
+
+    fn buffer_kind(&self, cx: &App) -> ItemBufferKind {
+        if self.table.read(cx).sheet.is_some() {
+            ItemBufferKind::Singleton
+        } else {
+            ItemBufferKind::None
+        }
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.table
+            .read(cx)
+            .sheet
+            .as_ref()
+            .is_some_and(Spreadsheet::is_dirty)
+    }
+
+    fn can_save(&self, cx: &App) -> bool {
+        self.table.read(cx).sheet.is_some() && self.editor_state().editor.read(cx).can_save(cx)
+    }
+
+    fn can_save_as(&self, cx: &App) -> bool {
+        self.table
+            .read(cx)
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| !sheet.read_only)
+            && self.editor_state().editor.read(cx).can_save_as(cx)
+    }
+
+    fn active_project_path(&self, cx: &App) -> Option<ProjectPath> {
+        self.table.read(cx).sheet.as_ref()?;
+        self.editor_state().editor.read(cx).active_project_path(cx)
+    }
+
+    fn suggested_filename(&self, cx: &App) -> SharedString {
+        let editor = self.editor_state().editor.read(cx);
+        if editor.can_save(cx) {
+            editor.suggested_filename(cx)
+        } else {
+            "Spreadsheet.csv".into()
+        }
+    }
+
+    fn has_conflict(&self, cx: &App) -> bool {
+        self.editor_state().editor.read(cx).has_conflict(cx)
+    }
+
+    fn has_deleted_file(&self, cx: &App) -> bool {
+        self.editor_state().editor.read(cx).has_deleted_file(cx)
+    }
+
+    fn save(
+        &mut self,
+        options: SaveOptions,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        self.save_csv(options, project, None, window, cx)
+    }
+
+    fn save_as(
+        &mut self,
+        project: Entity<Project>,
+        path: ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        self.save_csv(SaveOptions::default(), project, Some(path), window, cx)
+    }
+
+    fn reload(
+        &mut self,
+        _project: Entity<Project>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        // Discard only the spreadsheet draft, never unsaved edits in the source tab.
+        self.table.update(cx, |table, cx| {
+            table.sheet = None;
+            cx.notify();
+        });
+        self.parse_from_active_editor(false, cx);
+        Task::ready(Ok(()))
+    }
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
         Some(Icon::new(IconName::Table))
     }
 
-    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
+    fn tab_content_text(&self, detail: usize, cx: &App) -> SharedString {
+        if self.table.read(cx).sheet.is_some() {
+            return format!(
+                "Spreadsheet {}",
+                self.editor_state()
+                    .editor
+                    .read(cx)
+                    .tab_content_text(detail, cx)
+            )
+            .into();
+        }
         self.editor_state()
             .editor
             .read(cx)

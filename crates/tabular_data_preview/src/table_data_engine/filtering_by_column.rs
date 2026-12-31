@@ -3,11 +3,12 @@ use std::{
     sync::Arc,
 };
 
-use ui::{SharedString, table_row::TableRow};
+use super::{Cell, Edits, value};
+use ui::SharedString;
 
 use crate::{
     table_data_engine::TableDataEngine,
-    types::{AnyColumn, DataRow, TableCell},
+    types::{AnyColumn, DataRow, TableLikeContent},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,6 +46,25 @@ pub(crate) struct FilterStack {
     retention_config: HashMap<AnyColumn, HashSet<Option<SharedString>>>,
 }
 
+impl FilterStack {
+    pub fn is_empty(&self) -> bool {
+        self.retention_config.is_empty()
+    }
+
+    pub(super) fn matches(
+        &self,
+        contents: &TableLikeContent,
+        edits: &Edits,
+        row: DataRow,
+        exclude: Option<AnyColumn>,
+    ) -> bool {
+        self.retention_config.iter().all(|(&column, allowed)| {
+            Some(column) == exclude
+                || allowed.contains(&value(contents, edits, Cell::data(row, column)).cloned())
+        })
+    }
+}
+
 impl TableDataEngine {
     pub(crate) fn has_active_filters(&self, col: AnyColumn) -> bool {
         self.filter_stack.retention_config.contains_key(&col)
@@ -60,70 +80,41 @@ impl TableDataEngine {
         &self,
         column: AnyColumn,
     ) -> anyhow::Result<Arc<Vec<(FilterEntry, FilterEntryState)>>> {
-        let all_column_entries = self
-            .all_filters
-            .get(&column)
-            .ok_or_else(|| anyhow::anyhow!("Expected {column:?} to have filter entries"))?;
-
-        let empty = HashSet::new();
-        let active_column_filters = self
-            .filter_stack
-            .retention_config
-            .get(&column)
-            .unwrap_or(&empty);
-
-        // Rows that survive every *other* active column's filter. `column`'s own
-        // filter is excluded so its entries reflect what selecting them would
-        // add rather than being constrained by the current selection.
-        let rows_passing_other_filters =
-            retain_rows(&self.contents.rows, &self.filter_stack, Some(column));
-
-        // Only used to populate `Unavailable::blocked_by`, which the UI doesn't
-        // display by name; any other currently active column is a valid choice.
-        let blocking_column = self
-            .filter_stack
-            .retention_config
-            .keys()
-            .find(|&&col| col != column)
-            .copied();
-
-        all_column_entries
-            .iter()
-            .map(|entry| {
-                let adjusted_rows: Vec<DataRow> = entry
-                    .rows
-                    .iter()
-                    .filter(|row| rows_passing_other_filters.contains(row))
-                    .copied()
-                    .collect();
-
-                let is_applied = active_column_filters.contains(&entry.content);
-                let state = if adjusted_rows.is_empty() {
-                    let blocked_by = blocking_column.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Expected an active column other than {column:?} to block \
-                             {:?} when it has no rows passing other filters",
-                            entry.content
-                        )
-                    })?;
-                    FilterEntryState::Unavailable {
-                        blocked_by,
-                        is_applied,
-                    }
-                } else {
-                    FilterEntryState::Available { is_applied }
-                };
-
-                Ok((
-                    FilterEntry {
-                        content: entry.content.clone(),
-                        rows: adjusted_rows,
-                    },
-                    state,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map(Arc::new)
+        anyhow::ensure!(
+            column.0 < self.contents.number_of_cols,
+            "Invalid filter column"
+        );
+        let filters = &self.filter_stack.retention_config;
+        let active = filters.get(&column);
+        let blocking = filters.keys().find(|&&other| other != column).copied();
+        // Build only the requested column. An edit never has to re-index the entire grid.
+        let mut groups = HashMap::<Option<SharedString>, Vec<DataRow>>::new();
+        for row in (0..self.contents.rows.len()).map(DataRow) {
+            let content = self.value(Cell::data(row, column)).cloned();
+            let group = groups.entry(content).or_default();
+            if self
+                .filter_stack
+                .matches(&self.contents, &self.edits, row, Some(column))
+            {
+                group.push(row);
+            }
+        }
+        let mut entries = Vec::with_capacity(groups.len());
+        for (content, rows) in groups {
+            let is_applied = active.is_some_and(|values| values.contains(&content));
+            let state = if rows.is_empty() {
+                let blocked_by =
+                    blocking.ok_or_else(|| anyhow::anyhow!("Missing blocking filter"))?;
+                FilterEntryState::Unavailable {
+                    blocked_by,
+                    is_applied,
+                }
+            } else {
+                FilterEntryState::Available { is_applied }
+            };
+            entries.push((FilterEntry { content, rows }, state));
+        }
+        Ok(Arc::new(entries))
     }
 
     pub(crate) fn clear_filters_for_col(&mut self, col: AnyColumn) {
@@ -187,70 +178,9 @@ impl TableDataEngine {
     }
 }
 
-/// Calculate available filter entries for each column from the table data.
-pub fn calculate_available_filters(
-    content_rows: &[TableRow<TableCell>],
-    number_of_cols: usize,
-) -> HashMap<AnyColumn, Vec<FilterEntry>> {
-    let mut available_filters = HashMap::new();
-
-    for col_idx in 0..number_of_cols {
-        let column = AnyColumn::new(col_idx);
-        let mut value_to_rows: HashMap<Option<SharedString>, Vec<DataRow>> = HashMap::new();
-
-        for (row_index, row) in content_rows.iter().enumerate() {
-            let cell_value = row
-                .get(column)
-                .and_then(|cell| cell.display_value().cloned());
-            value_to_rows
-                .entry(cell_value)
-                .or_default()
-                .push(DataRow(row_index));
-        }
-
-        let filter_entries: Vec<FilterEntry> = value_to_rows
-            .into_iter()
-            .map(|(content, rows)| FilterEntry { content, rows })
-            .collect();
-
-        available_filters.insert(column, filter_entries);
-    }
-
-    available_filters
-}
-
-/// Returns the set of data rows that survive all active filters in the stack,
-/// optionally ignoring the filter on `exclude` without cloning the stack.
-pub fn retain_rows(
-    content_rows: &[TableRow<TableCell>],
-    filter_stack: &FilterStack,
-    exclude: Option<AnyColumn>,
-) -> HashSet<DataRow> {
-    let config = &filter_stack.retention_config;
-    if config.is_empty() {
-        return (0..content_rows.len()).map(DataRow).collect();
-    }
-
-    content_rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            config.iter().all(|(col, allowed_values)| {
-                if Some(*col) == exclude {
-                    return true;
-                }
-                let cell_value = row.get(*col).and_then(|cell| cell.display_value().cloned());
-                allowed_values.contains(&cell_value)
-            })
-        })
-        .map(|(index, _)| DataRow(index))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::TableLikeContent;
     use proptest::prelude::*;
 
     fn small_value() -> impl Strategy<Value = &'static str> {
@@ -281,7 +211,6 @@ mod tests {
     fn build_engine(table_text: &str) -> TableDataEngine {
         let mut engine = TableDataEngine::default();
         engine.contents = Arc::new(TableLikeContent::from_str(table_text.to_string()));
-        engine.calculate_available_filters();
         engine
     }
 

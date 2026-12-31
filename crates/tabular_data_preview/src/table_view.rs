@@ -57,13 +57,16 @@ impl CellSelection {
     pub fn display_bounds(
         &self,
         d2d: &DisplayToDataMapping,
+        display_column: impl Fn(AnyColumn) -> usize,
     ) -> Option<(RangeInclusive<usize>, RangeInclusive<usize>)> {
         let anchor_row = d2d.get_display_row(self.anchor.row)?.0;
         let focus_row = d2d.get_display_row(self.focus.row)?.0;
         let min_row = anchor_row.min(focus_row);
         let max_row = anchor_row.max(focus_row);
-        let min_col = self.anchor.col.0.min(self.focus.col.0);
-        let max_col = self.anchor.col.0.max(self.focus.col.0);
+        let anchor = display_column(self.anchor.col);
+        let focus = display_column(self.focus.col);
+        let min_col = anchor.min(focus);
+        let max_col = anchor.max(focus);
         Some((min_row..=max_row, min_col..=max_col))
     }
 }
@@ -106,6 +109,7 @@ impl PerformanceMetrics {
 
 pub struct TableView {
     pub(crate) engine: TableDataEngine,
+    pub(crate) sheet: Option<crate::spreadsheet::Spreadsheet>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) table_interaction_state: Entity<TableInteractionState>,
     pub(crate) column_widths: Entity<ResizableColumnsState>,
@@ -139,6 +143,7 @@ impl TableView {
 
         Self {
             engine: TableDataEngine::default(),
+            sheet: None,
             focus_handle: cx.focus_handle(),
             table_interaction_state,
             column_widths: cx.new(|_cx| {
@@ -159,8 +164,7 @@ impl TableView {
         }
     }
 
-    /// Replace the data shown by the grid. Recomputes filter menus and column widths, kicks off the
-    /// display-to-data recomputation, and clears the loading state.
+    /// Replace grid data, update column widths and rebuild the display-to-data mapping.
     pub fn set_contents(&mut self, contents: TableLikeContent, cx: &mut Context<Self>) {
         self.engine.set_contents(contents);
         // The old mapping may reference rows removed by this change. Clear it immediately
@@ -225,13 +229,14 @@ impl TableView {
     /// change. Storing the task cancels any previous in-flight computation automatically.
     pub(crate) fn apply_filter_sort(&mut self, cx: &mut Context<Self>) {
         let contents = self.engine.contents.clone();
+        let edits = self.engine.edits.clone();
         let filter_stack = self.engine.filter_stack.clone();
         let sorting = self.engine.applied_sorting;
 
         self.filter_sort_task = Some(cx.spawn(async move |this, cx| {
             let mapping = cx
                 .background_spawn(async move {
-                    DisplayToDataMapping::compute(&contents, &filter_stack, sorting)
+                    DisplayToDataMapping::compute(&contents, &edits, &filter_stack, sorting)
                 })
                 .await;
 
@@ -250,7 +255,7 @@ impl TableView {
 
     #[inline]
     pub(crate) fn is_selection_enabled(&self) -> bool {
-        cfg!(any(test, debug_assertions))
+        self.sheet.is_some() || cfg!(any(test, debug_assertions))
     }
 
     pub(crate) fn move_focused_cell(
@@ -296,7 +301,7 @@ impl TableView {
                     .engine
                     .d2d_mapping()
                     .get_display_row(selection.focus.row)
-                    .map(|r| (r.0, selection.focus.col.0))
+                    .map(|r| (r.0, self.display_column(selection.focus.col)))
                     .unwrap_or((0, 0));
                 (selection.anchor, focus_pos)
             }
@@ -305,7 +310,7 @@ impl TableView {
                 else {
                     return;
                 };
-                let initial_cell = DataCellId::new(initial_row, AnyColumn(0));
+                let initial_cell = DataCellId::new(initial_row, self.source_column(0));
                 (initial_cell, (0, 0))
             }
         };
@@ -321,7 +326,7 @@ impl TableView {
         let Some(new_data_row) = self.engine.d2d_mapping().get_data_row(DisplayRow(new_row)) else {
             return;
         };
-        let new_cell = DataCellId::new(new_data_row, AnyColumn(new_column));
+        let new_cell = DataCellId::new(new_data_row, self.source_column(new_column));
 
         self.selection = Some(if extend {
             CellSelection::new(anchor, new_cell)
@@ -470,7 +475,6 @@ impl Focusable for TableView {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
 
     use gpui::{Action, TestAppContext, VisualTestContext};
 
@@ -507,6 +511,7 @@ mod tests {
             view.set_contents(contents, cx);
             view.engine.set_d2d_mapping(DisplayToDataMapping::compute(
                 &view.engine.contents,
+                &view.engine.edits,
                 &view.engine.filter_stack,
                 view.engine.applied_sorting,
             ));
@@ -529,7 +534,7 @@ mod tests {
         view.read_with(cx, |this, _| {
             this.selection
                 .as_ref()?
-                .display_bounds(this.engine.d2d_mapping())
+                .display_bounds(this.engine.d2d_mapping(), |col| this.display_column(col))
         })
     }
 
@@ -545,19 +550,16 @@ mod tests {
 
     #[test]
     fn test_cell_selection_display_bounds() {
-        let mut d2d = DisplayToDataMapping::default();
-        d2d.mapping = Arc::new(HashMap::from([
-            (DisplayRow(0), DataRow(5)),
-            (DisplayRow(1), DataRow(2)),
-            (DisplayRow(2), DataRow(8)),
-        ]));
-
+        let d2d = DisplayToDataMapping::from_rows(9, vec![DataRow(5), DataRow(2), DataRow(8)]);
         let selection = CellSelection::new(
             DataCellId::new(DataRow(5), AnyColumn(1)),
             DataCellId::new(DataRow(8), AnyColumn(3)),
         );
 
-        assert_eq!(selection.display_bounds(&d2d), Some((0..=2, 1..=3)));
+        assert_eq!(
+            selection.display_bounds(&d2d, |col| col.0),
+            Some((0..=2, 1..=3))
+        );
     }
 
     #[gpui::test]

@@ -3,7 +3,9 @@
 use gpui::{AnyElement, ClipboardItem, ElementId, MouseButton, StatefulInteractiveElement};
 use ui::{Color, Divider, Label, LabelSize, SharedString, Tooltip, div, prelude::*};
 
-use crate::{TableView, settings::VerticalAlignment, types::DisplayCellId};
+use crate::{
+    TableView, settings::VerticalAlignment, table_data_engine::Cell, types::DisplayCellId,
+};
 
 /// Adds a right-click-to-copy handler and a tooltip showing `text` plus `hint`
 /// (e.g. "Right click to copy content") to a `Stateful` element.
@@ -32,14 +34,33 @@ pub(crate) fn with_copy_on_right_click<E: StatefulInteractiveElement>(
 
 impl TableView {
     /// Create selectable table cell with mouse event handlers.
-    pub fn create_selectable_cell(
+    pub(crate) fn create_selectable_cell(
+        &self,
         display_cell_id: DisplayCellId,
+        cell: Cell,
         cell_content: SharedString,
         vertical_alignment: VerticalAlignment,
         cx: &Context<TableView>,
     ) -> AnyElement {
-        create_table_cell(display_cell_id, cell_content, vertical_alignment, cx)
-            // Mouse events handlers will be here
+        let hint = if self.sheet.as_ref().is_some_and(|sheet| sheet.editable()) {
+            "Double-click to edit · Right-click to copy"
+        } else {
+            "Right-click to copy"
+        };
+        create_table_cell(display_cell_id, cell_content, vertical_alignment, hint, cx)
+            .debug_selector(|| {
+                format!(
+                    "sheet-cell-{}-{}",
+                    display_cell_id.row.0, display_cell_id.col.0
+                )
+            })
+            .when(self.sheet.is_some(), |div| {
+                div.on_click(
+                    cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                        view.click_cell(cell, event.click_count() > 1, window, cx);
+                    }),
+                )
+            })
             .into_any_element()
     }
 }
@@ -49,6 +70,7 @@ fn create_table_cell(
     display_cell_id: DisplayCellId,
     cell_content: SharedString,
     vertical_alignment: VerticalAlignment,
+    hint: &'static str,
     cx: &Context<'_, TableView>,
 ) -> gpui::Stateful<Div> {
     let cell = div()
@@ -57,7 +79,7 @@ fn create_table_cell(
             *display_cell_id.col as u64,
         ))
         .flex()
-        .h_full()
+        .size_full()
         .px_1()
         .border_color(cx.theme().colors().border_variant)
         .map(|div| match vertical_alignment {
@@ -65,6 +87,5 @@ fn create_table_cell(
             VerticalAlignment::Center => div.items_center(),
         })
         .font_buffer(cx);
-    with_copy_on_right_click(cell, cell_content.clone(), "Right click to copy content")
-        .child(div().child(cell_content))
+    with_copy_on_right_click(cell, cell_content.clone(), hint).child(div().child(cell_content))
 }
